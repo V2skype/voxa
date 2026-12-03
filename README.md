@@ -6,6 +6,7 @@
   <a href="../../releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/V2skype/voxa?label=download&style=for-the-badge&color=8b5cf6"></a>
   <img alt="Windows 10/11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-3b82f6?style=for-the-badge">
   <img alt="Runs offline" src="https://img.shields.io/badge/runs-100%25%20offline-10b981?style=for-the-badge">
+  <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-f472b6?style=for-the-badge">
 </p>
 
 **Voxa turns your voice into text in any app.** Hold a shortcut, talk, let go – your words appear wherever your
@@ -151,3 +152,8 @@ and [Qt for Python](https://doc.qt.io/qtforpython/). Compact models by
 [mobiuslabs](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo),
 [Zoont](https://huggingface.co/Zoont/faster-whisper-large-v3-turbo-int8-ct2) and
 [rhasspy](https://huggingface.co/rhasspy/faster-whisper-small-int8).
+
+## License
+
+[MIT](LICENSE): use, change and share Voxa freely, just keep the copyright notice. The speech models keep
+their own licenses (Whisper and the converted models are MIT).
