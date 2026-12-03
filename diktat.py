@@ -5,7 +5,7 @@ import os, sys, re, gc, json, glob, time, math, types, threading, ctypes, faulth
 from ctypes import wintypes
 
 APP = "Voxa"
-APP_VERSION = "1.3"  # bump on every release (release.ps1 reads it from here)
+APP_VERSION = "1.4"  # bump on every release (release.ps1 reads it from here)
 UPDATE_REPO = "V2skype/voxa"  # GitHub repository that hosts the releases
 APPDIR = os.path.join(os.environ["LOCALAPPDATA"], "diktat")  # old folder name kept: the model lives there
 # large-v3 (or large-v3-turbo from the Lite installer) on a GPU; without NVIDIA the smaller, quick "small"
@@ -45,7 +45,7 @@ _SYS = _SYS if _SYS in "de en es fr it pt nl pl tr ru uk ar hi ja zh ko".split()
 DEFAULTS = {"hotkey": [0x11, 0x5B], "mode": "hold", "insert": "paste", "language": "", "languages": list(dict.fromkeys([_SYS, "en"])),
             "mic": "", "autostart": False, "always_show": True, "fillers": True, "words": [],
             "ui_lang": "de" if _SYS == "de" else "en", "theme": "aurora", "pill_style": "wave", "pill_pos": "bottom", "accent": "",
-            "pill_size": "m", "pill_opacity": 100, "sounds": False, "style": "normal", "replace": [], "name": "", "lists": True,
+            "pill_size": "m", "pill_opacity": 100, "sounds": False, "style": "normal", "replace": [], "name": "", "lists": True, "translate": "off",
             "glow": "rainbow", "glow_strength": "normal", "glow_wave": True, "show": "both", "auto_update": True}
 LANGUAGES = [("de", "Deutsch"), ("en", "English"), ("es", "Español"), ("fr", "Français"), ("it", "Italiano"),
              ("pt", "Português"), ("nl", "Nederlands"), ("pl", "Polski"), ("tr", "Türkçe"), ("ru", "Русский"),
@@ -114,7 +114,7 @@ TR = {
         insert="Text einfügen", insert_d="Einfügen klappt überall, Tippen hilft in Spielen ohne Strg+V",
         paste="Einfügen", type="Tippen", autostart="Mit Windows starten",
         autostart_d="Voxa beim Anmelden im Hintergrund starten", tray_open="Voxa öffnen", tray_quit="Beenden",
-        auto_update="Automatisch aktualisieren", auto_update_d="Neue Versionen von GitHub laden, sobald es sie gibt",
+        auto_update="Automatisch aktualisieren", translate="Ins Englische übersetzen", translate_d="Sprich irgendeine Sprache, Voxa schreibt Englisch. „Mit Shift“: nur wenn du beim Diktieren zusätzlich Shift hältst", tr_off="Aus", tr_shift="Mit Shift", tr_always="Immer", auto_update_d="Neue Versionen von GitHub laden, sobald es sie gibt",
         upd_title="Voxa {v} ist da", upd_ready="Klick hier, um Voxa neu zu starten.",
         upd_exe="Lade die neue Version auf GitHub herunter.",
         sec_accent="Akzentfarbe", accent_default="Design", pill_size="Größe der Pille", pill_size_d="Wie groß die Pille ist",
@@ -167,7 +167,7 @@ TR = {
         insert="Insert text", insert_d="Paste works everywhere, Type helps in games without Ctrl+V",
         paste="Paste", type="Type", autostart="Start with Windows",
         autostart_d="Start Voxa in the background when you sign in", tray_open="Open Voxa", tray_quit="Quit",
-        auto_update="Update automatically", auto_update_d="Download new versions from GitHub as soon as they exist",
+        auto_update="Update automatically", translate="Translate to English", translate_d="Speak any language, Voxa writes English. “With Shift”: only while you also hold Shift as you dictate", tr_off="Off", tr_shift="With Shift", tr_always="Always", auto_update_d="Download new versions from GitHub as soon as they exist",
         upd_title="Voxa {v} is here", upd_ready="Click here to restart Voxa.",
         upd_exe="Get the new version on GitHub.",
         sec_accent="Accent colour", accent_default="Theme", pill_size="Pill size", pill_size_d="How big the pill is",
@@ -377,6 +377,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
+SHIFTS = {0x10, 0xA0, 0xA1}  # a shortcut that contains Shift can't also mean "translate"
 user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
 user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.GetKeyNameTextW.argtypes = [wintypes.LONG, wintypes.LPWSTR, ctypes.c_int]
@@ -627,6 +628,8 @@ class Engine(QObject):
                 trimmed = True
             keys = self.cfg["hotkey"]
             now = bool(keys) and not self.paused and all(pressed(k) for k in keys)
+            if self.recording and pressed(0x10) and not set(keys) & SHIFTS:
+                self.shift = True
             if self.cfg["mode"] == "hold":
                 if now and not was:
                     self._start()
@@ -637,7 +640,7 @@ class Engine(QObject):
             was = now
 
     def _start(self):
-        self.chunks = []
+        self.chunks, self.shift = [], False
         self.window = user32.GetForegroundWindow()
 
         def cb(indata, frames, t, status):
@@ -674,7 +677,9 @@ class Engine(QObject):
                 save_wav(os.path.join(APPDIR, "last.wav"), audio)
             except OSError:
                 pass
-            text, lang = self._transcribe(audio, context)
+            mode = self.cfg["translate"]
+            translate = mode == "always" or (mode == "shift" and self.shift)
+            text, lang = self._transcribe(audio, "" if translate else context, translate)
             if self.cfg["fillers"]:
                 text = clean_text(text, lang)
             text = fix_start(text, lang, context)
@@ -689,30 +694,32 @@ class Engine(QObject):
             self.result.emit(out, lang, len(audio) / RATE)
         self.set_state("idle")
 
-    def _transcribe(self, audio, context):
+    def _transcribe(self, audio, context, translate=False):
         texts, lang = [], ""
         for piece in split_audio(audio):
-            text, lang = self._transcribe_piece(piece, context)
+            text, lang = self._transcribe_piece(piece, context, translate)
             if text:
                 texts.append(fix_start(text, lang, context) if texts else text)
                 context = text
         return " ".join(texts), lang
 
-    def _transcribe_piece(self, audio, context):
+    def _transcribe_piece(self, audio, context, translate=False):
         lang, allowed = self.cfg["language"] or None, self.cfg["languages"]
         if not lang and allowed:  # only choose between "my languages"
             _, _, probs = self.model.detect_language(audio)
             p = dict(probs)
             lang = max(allowed, key=lambda l: p.get(l, 0.0))
-        prompt = context[-300:] if context else STYLE_PROMPT.get(lang)
+        # Whisper only translates into English; the prompt then has to be English too
+        prompt = context[-300:] if context else STYLE_PROMPT.get("en" if translate else lang)
         # VAD a bit more generous (quiet/fast words stay in); don't drop segments as "silence",
         # because the VAD already removed silence
-        segs, info = self.model.transcribe(audio, language=lang, beam_size=5, vad_filter=True,
+        segs, info = self.model.transcribe(audio, language=lang, task="translate" if translate else "transcribe",
+                                           beam_size=5, vad_filter=True,
                                            vad_parameters=dict(threshold=0.35, speech_pad_ms=500),
                                            no_speech_threshold=None,
                                            condition_on_previous_text=False, initial_prompt=prompt,
                                            hotwords=", ".join(self.cfg["words"]) or None)
-        return " ".join(s.text.strip() for s in segs).strip(), info.language
+        return " ".join(s.text.strip() for s in segs).strip(), "en" if translate else info.language
 
     def _mic_index(self):
         for i, d in enumerate(sd.query_devices()):
@@ -2073,6 +2080,8 @@ class Window(QWidget):
             ("style", "style_d", self.segmented("style", [("normal", "st_normal"), ("casual", "st_casual"),
                                                          ("lower", "st_lower")])),
             ("lists", "lists_d", self.switch("lists")),
+            ("translate", "translate_d", self.segmented("translate", [("off", "tr_off"), ("shift", "tr_shift"),
+                                                                     ("always", "tr_always")])),
             ("sounds", "sounds_d", self.switch("sounds")),
             ("insert", "insert_d", self.segmented("insert", [("paste", "paste"), ("type", "type")])),
             ("autostart", "autostart_d", self.switch("autostart", set_autostart)),

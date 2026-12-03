@@ -107,6 +107,7 @@ German versions (*"erstens …"*, *"Platz eins …"*).
 | **Insert text** | **Paste** works everywhere; **Type** sends real keystrokes for games and apps that block Ctrl + V. |
 | **Writing style** | Normal, **Casual** (no full stop at the end) or **lowercase**. |
 | **Detect lists** | Turns spoken lists and rankings into numbered lines (see above). |
+| **Translate to English** | **Off** writes what you say. **With Shift** translates only when you also hold Shift while dictating. **Always** writes English whatever you speak. Works best with the *Best quality* model. |
 | **Sounds** | A short tone when recording starts and stops. |
 | **Start with Windows** | Starts Voxa quietly in the background when you sign in. |
 | **Update automatically** | Installs new versions from this repository (see *Updates*). |
