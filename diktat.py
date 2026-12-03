@@ -1,36 +1,36 @@
-"""Voxa: Tastenkombination halten, sprechen, loslassen -> Text landet im aktiven Fenster.
-Lokal mit Whisper large-v3 (99 Sprachen). Pille am Bildschirmrand, App-Fenster ueber Tray oder Pille.
+"""Voxa: hold a key, speak, release -> the text lands in the active window.
+Runs locally with Whisper (99 languages). Pill at the screen edge, app window via tray or pill.
 """
 import os, sys, re, gc, json, glob, time, math, types, threading, ctypes, faulthandler, winreg, wave, subprocess, urllib.request
 from ctypes import wintypes
 
 APP = "Voxa"
-APP_VERSION = "1.2"  # bei jeder Veroeffentlichung hochzaehlen (release.ps1 liest sie hier)
-UPDATE_REPO = "V2skype/voxa"  # GitHub-Repository mit den Releases
-APPDIR = os.path.join(os.environ["LOCALAPPDATA"], "diktat")  # alter Ordnername bleibt: dort liegt das Modell
-# large-v3 (oder large-v3-turbo vom Lite-Installer) mit Grafikkarte; ohne NVIDIA das kleinere, flotte "small"
-MODEL_DIR = next((os.path.join(APPDIR, m) for m in ("model-large-v3", "model-large-v3-turbo", "model-small")
+APP_VERSION = "1.3"  # bump on every release (release.ps1 reads it from here)
+UPDATE_REPO = "V2skype/voxa"  # GitHub repository that hosts the releases
+APPDIR = os.path.join(os.environ["LOCALAPPDATA"], "diktat")  # old folder name kept: the model lives there
+# large-v3 (or large-v3-turbo from the Lite installer) on a GPU; without NVIDIA the smaller, quick "small"
+MODEL_DIR = next((os.path.join(APPDIR, m) for m in ("model-large-v3", "model-large-v3-turbo-fp16", "model-large-v3-turbo", "model-small")
                   if os.path.exists(os.path.join(APPDIR, m, "model.bin"))), os.path.join(APPDIR, "model-large-v3"))
 SETTINGS_FILE = os.path.join(APPDIR, "settings.json")
 HISTORY_FILE = os.path.join(APPDIR, "history.json")
 RATE = 16000
 os.makedirs(APPDIR, exist_ok=True)
 
-if sys.stdout is None:  # .exe / pythonw: Ausgaben und Abstuerze ins Log
+if sys.stdout is None:  # .exe / pythonw: send output and crashes to the log
     sys.stdout = sys.stderr = open(os.path.join(APPDIR, "diktat.log"), "w", buffering=1, encoding="utf-8")
 faulthandler.enable()
 
-# CUDA-DLLs (pip-Paket nvidia-cublas) auffindbar machen; cuDNN braucht Whisper in ctranslate2 nicht
+# make the CUDA DLLs (pip package nvidia-cublas) findable; Whisper in ctranslate2 doesn't need cuDNN
 _base = sys._MEIPASS if getattr(sys, "frozen", False) else os.path.join(sys.prefix, "Lib", "site-packages")
 for _d in glob.glob(os.path.join(_base, "nvidia", "*", "bin")):
     os.add_dll_directory(_d)
     os.environ["PATH"] = _d + os.pathsep + os.environ["PATH"]
-# PyAV braucht faster-whisper nur zum Datei-Decoding; wir geben numpy-Audio rein -> spart ~60 MB in der .exe
+# faster-whisper only needs PyAV to decode files; we pass numpy audio -> saves ~60 MB in the .exe
 sys.modules.setdefault("av", types.ModuleType("av"))
 
 import numpy as np
 import sounddevice as sd
-from PySide6.QtCore import Qt, QTimer, QObject, Signal, QUrl, QRect, QRectF, QPointF, QPropertyAnimation, QElapsedTimer, QEasingCurve, QSize
+from PySide6.QtCore import Qt, QTimer, QObject, Signal, QUrl, QLocale, QRect, QRectF, QPointF, QPropertyAnimation, QElapsedTimer, QEasingCurve, QSize
 from PySide6.QtGui import (QPainter, QColor, QIcon, QPixmap, QLinearGradient, QRadialGradient, QFont, QAction,
                            QGuiApplication, QPainterPath, QPen, QFontMetrics, QImage, QDesktopServices)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -39,19 +39,22 @@ from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButto
                                QListWidgetItem, QSystemTrayIcon, QMenu, QLineEdit, QGraphicsOpacityEffect,
                                QGridLayout, QScrollArea, QStyledItemDelegate, QStyle)
 
-DEFAULTS = {"hotkey": [0x11, 0x5B], "mode": "hold", "insert": "paste", "language": "", "languages": ["de", "en"],
+# first start follows the Windows language: German UI on German systems, English everywhere else
+_SYS = QLocale.system().name()[:2]
+_SYS = _SYS if _SYS in "de en es fr it pt nl pl tr ru uk ar hi ja zh ko".split() else "en"
+DEFAULTS = {"hotkey": [0x11, 0x5B], "mode": "hold", "insert": "paste", "language": "", "languages": list(dict.fromkeys([_SYS, "en"])),
             "mic": "", "autostart": False, "always_show": True, "fillers": True, "words": [],
-            "ui_lang": "de", "theme": "aurora", "pill_style": "wave", "pill_pos": "bottom", "accent": "",
+            "ui_lang": "de" if _SYS == "de" else "en", "theme": "aurora", "pill_style": "wave", "pill_pos": "bottom", "accent": "",
             "pill_size": "m", "pill_opacity": 100, "sounds": False, "style": "normal", "replace": [], "name": "", "lists": True,
             "glow": "rainbow", "glow_strength": "normal", "glow_wave": True, "show": "both", "auto_update": True}
 LANGUAGES = [("de", "Deutsch"), ("en", "English"), ("es", "Español"), ("fr", "Français"), ("it", "Italiano"),
              ("pt", "Português"), ("nl", "Nederlands"), ("pl", "Polski"), ("tr", "Türkçe"), ("ru", "Русский"),
              ("uk", "Українська"), ("ar", "العربية"), ("hi", "हिन्दी"), ("ja", "日本語"), ("zh", "中文"), ("ko", "한국어")]
-# Sauber geschriebener Beispielsatz als Vorgabe: verhindert, dass Whisper in "alles klein, ohne Satzzeichen" kippt
+# cleanly written example sentence as prompt: keeps Whisper from slipping into "all lowercase, no punctuation"
 STYLE_PROMPT = {"de": "Hallo, wie geht's? Ich hoffe, alles ist gut. Bis morgen!",
                 "en": "Hello, how are you? I hope everything is fine. See you tomorrow!"}
 ICON_FONT = "Segoe Fluent Icons"
-CFG = dict(DEFAULTS)  # wird in main() durch die gespeicherten Einstellungen ersetzt
+CFG = dict(DEFAULTS)  # replaced in main() by the saved settings
 
 THEMES = {
     "aurora": dict(bg="#09090e", side="#0e0d18", card="#101018", input="#15141e", border="#1d1d2a", text="#ececf3",
@@ -213,10 +216,10 @@ def save_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=1)
 
 
-# ---------------- Text-Nachbearbeitung ----------------
+# ---------------- Text post-processing ----------------
 FILLERS = r"ä+h+m*|ö+h+m*|e+h+m+|h+m+"
-FILLERS_EN = r"|u+h+m*|u+m+|e+r+m+"  # "um" nur im Englischen, im Deutschen ist es ein echtes Wort
-# Woerter, die im Deutschen mitten im Satz klein bleiben (Nomen erkennen wir nicht, also nur diese)
+FILLERS_EN = r"|u+h+m*|u+m+|e+r+m+"  # "um" only in English, in German it's a real word
+# words that stay lowercase mid-sentence in German (we can't detect nouns, so only these)
 DE_LOWER = set("und oder aber denn dass weil wenn ob als wie was wo wer ich du er sie es wir ihr der die das den dem "
                "des ein eine einen einem einer mit zu in im auf für von vom bei nach aus an am um nicht ja nein dann "
                "also noch auch so sehr schon nur mal doch halt eben".split())
@@ -235,7 +238,7 @@ def clean_text(text, lang):
 
 
 def fix_start(text, lang, prev):
-    """Erster Buchstabe: gross am Satzanfang, klein wenn das vorige Diktat mitten im Satz aufgehoert hat."""
+    """First letter: capital at the start of a sentence, lowercase if the previous dictation stopped mid-sentence."""
     if not text:
         return text
     continues = bool(prev) and prev.rstrip()[-1:] not in ".!?"
@@ -248,7 +251,7 @@ def fix_start(text, lang, prev):
 
 
 def apply_replacements(text, pairs):
-    for src, dst in pairs:  # Satzzeichen direkt nach dem Stichwort nur am Textende mitschlucken
+    for src, dst in pairs:  # swallow punctuation right after the trigger only at the end of the text
         text = re.sub(rf"(?<!\w){re.escape(src)}(?!\w)(?:[.!?](?=\s*$))?", lambda m: dst, text, flags=re.I)
     return text
 
@@ -259,11 +262,11 @@ def apply_style(text, style):
     return text.lower() if style == "lower" else text
 
 
-# ---- Listen: "first ... then ..." bzw. "one dot ..." -> nummerierte Zeilen
+# ---- Lists: "first ... then ..." or "one dot ..." -> numbered lines
 NUM_WORDS = {w: i + 1 for i, w in enumerate("one two three four five six seven eight nine ten".split())}
 NUM_WORDS.update({w: i + 1 for i, w in enumerate("eins zwei drei vier fünf sechs sieben acht neun zehn".split())})
 _NUMW = "|".join(NUM_WORDS)
-# "one dot pizza", "Nummer zwei Punkt Pasta", "3. Käse" – aber nicht "one point five"
+# "one dot pizza", "Nummer zwei Punkt Pasta", "3. Käse" – but not "one point five"
 _NUM = rf"\d{{1,2}}|{_NUMW}"
 SPOKEN_NUM = re.compile(rf"(?<![\w.])(?:(?:number|nummer)\s+({_NUM})[\s,:.]+|({_NUM})\s*(?:dot|point|punkt|\.)(?!\d)[\s,:]*)"
                         rf"(?!(?:{_NUMW})\b)(?=[^\W\d])", re.I)
@@ -273,7 +276,7 @@ LIST_NEXT = (r"after that comes|after that|afterwards|and then|then|next|secondl
              r"finally|lastly|and last|und als letztes|als letztes|als nächstes|und dann|danach|anschließend|"
              r"dann|zweitens|drittens|viertens|fünftens|zum schluss|zuletzt|schließlich")
 LIST_TAIL = re.compile(r"(?:[,\s]+(?:yeah|yes|okay|ok|ja|genau|und so|etc|usw)\.?)+$", re.I)
-# Ranglisten: "first place, pizza", "Platz zwei: Pasta", "auf dem dritten Platz Döner", "secondly", "zweitens"
+# Rankings: "first place, pizza", "Platz zwei: Pasta", "auf dem dritten Platz Döner", "secondly", "zweitens"
 ORDS = {}
 for _i, _w in enumerate("first second third fourth fifth sixth seventh eighth ninth tenth".split()):
     ORDS[_w], ORDS[_w + "ly"] = _i + 1, _i + 1
@@ -315,14 +318,14 @@ def _from_marks(text, marks, nums):
 
 def format_list(text):
     marks = list(SPOKEN_NUM.finditer(text))
-    if len(marks) >= 2:  # gesprochene Nummern
+    if len(marks) >= 2:  # spoken numbers
         nums = [int(g) if g.isdigit() else NUM_WORDS[g.lower()] for g in (m.group(1) or m.group(2) for m in marks)]
         return _from_marks(text, marks, nums)
     marks = list(RANK.finditer(text))
     nums = [_rank_num(m) for m in marks]
-    if len(marks) >= 2 and len(set(nums)) == len(nums):  # Rangliste, auch rueckwaerts gezaehlt
+    if len(marks) >= 2 and len(set(nums)) == len(nums):  # ranking, also counted backwards
         return _from_marks(text, marks, nums)
-    text = WORD_NUM.sub(lambda m: f"{NUM_WORDS[m.group(1).lower()]}. ", text)  # einzelnes "one dot" -> "1."
+    text = WORD_NUM.sub(lambda m: f"{NUM_WORDS[m.group(1).lower()]}. ", text)  # a single "one dot" -> "1."
     m = re.match(rf"\s*(?:{LIST_FIRST})\b[\s,:.]*", text, re.I)
     if not m:
         return text
@@ -369,7 +372,7 @@ assert fix_start("And then.", "en", "We went home") == "and then."
 assert fix_start("Neuer Satz.", "de", "Fertig.") == "Neuer Satz."
 
 
-# ---------------- Win32: Tasten abfragen und Text einfuegen (ohne Hooks) ----------------
+# ---------------- Win32: read keys and insert text (no hooks) ----------------
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -420,7 +423,7 @@ EXTENDED_VK = set(range(0x21, 0x2F)) | {0x5D, 0x6F, 0x90}
 
 
 def pressed(vk):
-    if vk == 0x5B:  # linke oder rechte Win-Taste
+    if vk == 0x5B:  # left or right Win key
         return bool(user32.GetAsyncKeyState(0x5B) & 0x8000 or user32.GetAsyncKeyState(0x5C) & 0x8000)
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
@@ -473,7 +476,7 @@ def _unicode_events(text):
 
 
 def _open_clipboard():
-    for _ in range(25):  # eine andere App kann die Zwischenablage kurz blockieren
+    for _ in range(25):  # another app can block the clipboard for a moment
         if user32.OpenClipboard(None):
             return True
         time.sleep(0.02)
@@ -515,32 +518,32 @@ def paste_text(text):
     if not set_clipboard(text.replace("\n", "\r\n")):
         return type_text(text)
     _send([INPUT(1, _INPUTUNION(ki=KEYBDINPUT(vk, 0, fl, 0, 0)))
-           for vk, fl in [(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)]])  # Strg+V
-    time.sleep(0.3)  # Ziel-App muss erst einfuegen, bevor die alte Zwischenablage zurueckkommt
+           for vk, fl in [(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)]])  # Ctrl+V
+    time.sleep(0.3)  # the target app must paste before the old clipboard comes back
     if old is not None:
         set_clipboard(old)
 
 
 def trim_memory():
-    """Ungenutzten Arbeitsspeicher an Windows zurueckgeben. Das Modell liegt im Grafikspeicher;
-    gemessen: 814 MB -> 7 MB, naechstes Diktat nur ~0,05 s langsamer."""
+    """Give unused memory back to Windows. The model lives in GPU memory;
+    measured: 814 MB -> 7 MB, next dictation only ~0.05 s slower."""
     gc.collect()
-    # -1 = eigener Prozess; als 64-bit-Handle uebergeben, sonst lehnt Windows ihn ab (Fehler 6)
+    # -1 = own process; pass it as a 64-bit handle, otherwise Windows rejects it (error 6)
     ctypes.windll.psapi.EmptyWorkingSet(ctypes.c_void_p(-1))
 
 
-# ---------------- Engine: Hotkey, Aufnahme, Whisper ----------------
+# ---------------- Engine: hotkey, recording, Whisper ----------------
 MAX_PIECE = 25 * RATE
 
 
 def split_audio(audio):
-    """Lange Aufnahmen an der leisesten Stelle teilen: jedes Stueck passt in ein 30-s-Fenster von Whisper.
-    Sonst gehen an der 30-s-Grenze gern Woerter verloren."""
+    """Split long recordings at the quietest spot so each piece fits Whisper's 30 s window.
+    Otherwise words tend to get lost at the 30 s boundary."""
     pieces = []
     while len(audio) > MAX_PIECE:
         start = 12 * RATE
-        frames = audio[start:MAX_PIECE].reshape(-1, RATE // 10)  # 0,1-s-Bloecke
-        energy = np.convolve((frames ** 2).mean(1), np.ones(3), "same")  # geglaettet: echte Pause statt Silbenluecke
+        frames = audio[start:MAX_PIECE].reshape(-1, RATE // 10)  # 0.1 s blocks
+        energy = np.convolve((frames ** 2).mean(1), np.ones(3), "same")  # smoothed: a real pause instead of a gap between syllables
         cut = start + int(np.argmin(energy)) * (RATE // 10) + RATE // 20
         pieces.append(audio[:cut])
         audio = audio[cut:]
@@ -576,15 +579,15 @@ def save_wav(path, audio):
 
 class Engine(QObject):
     state = Signal(str)               # loading | idle | rec | busy | error
-    status = Signal(str)              # Schluessel fuer T(): loading | ready | model_missing | mic_error
-    result = Signal(str, str, float)  # text, sprache, sekunden
+    status = Signal(str)              # keys for T(): loading | ready | model_missing | mic_error
+    result = Signal(str, str, float)  # text, language, seconds
 
     def __init__(self, cfg):
         super().__init__()
         self.cfg, self.model, self.mode, self.device = cfg, None, "loading", ""
         self.level, self.paused, self.recording, self.rec_start = 0.0, False, False, 0.0
         self.chunks, self.stream = [], None
-        self.last = ("", None, 0.0)  # letztes Diktat: text, fenster, zeit -> Kontext fuers naechste
+        self.last = ("", None, 0.0)  # last dictation: text, window, time -> context for the next one
 
     def set_state(self, s):
         self.mode = s
@@ -597,13 +600,13 @@ class Engine(QObject):
         from faster_whisper import WhisperModel
         self.status.emit("loading")
         if not os.path.exists(os.path.join(MODEL_DIR, "model.bin")):
-            # shortcut: kein Auto-Download; das Modell legt der Installer nach %LOCALAPPDATA%\diktat
+            # shortcut: no auto-download; the installer puts the model in %LOCALAPPDATA%\diktat
             print("Modell fehlt in", MODEL_DIR)
             self.status.emit("model_missing")
             return self.set_state("error")
         try:
             self.model = WhisperModel(MODEL_DIR, device="cuda", compute_type="float16")
-            self._transcribe(np.zeros(RATE, np.float32), "")  # CUDA-Fehler und VAD jetzt laden statt spaeter
+            self._transcribe(np.zeros(RATE, np.float32), "")  # load CUDA errors and VAD now instead of later
             self.device = "GPU"
         except Exception as e:
             print("GPU nicht nutzbar:", e)
@@ -619,7 +622,7 @@ class Engine(QObject):
             time.sleep(0.012)
             if self.mode != "idle":
                 idle_since, trimmed = time.time(), False
-            elif not trimmed and time.time() - idle_since > 10:  # nach 10 s Ruhe Speicher freigeben
+            elif not trimmed and time.time() - idle_since > 10:  # give memory back after 10 s of quiet
                 trim_memory()
                 trimmed = True
             keys = self.cfg["hotkey"]
@@ -655,7 +658,7 @@ class Engine(QObject):
             beep(SOUND_START)
 
     def _finish(self):
-        time.sleep(0.25)  # letzte Silbe nicht abschneiden
+        time.sleep(0.25)  # don't cut off the last syllable
         self.stream.stop()
         self.stream.close()
         if self.cfg["sounds"]:
@@ -667,7 +670,7 @@ class Engine(QObject):
         context = prev_text if prev_win == self.window and time.time() - prev_t < 120 else ""
         text, lang = "", ""
         if len(audio) >= RATE * 0.3:
-            try:  # letzte Aufnahme behalten: hilft, wenn mal Woerter fehlen
+            try:  # keep the last recording: helps when words go missing
                 save_wav(os.path.join(APPDIR, "last.wav"), audio)
             except OSError:
                 pass
@@ -677,7 +680,7 @@ class Engine(QObject):
             text = fix_start(text, lang, context)
         listed = format_list(text) if self.cfg["lists"] else text
         out = apply_style(apply_replacements(listed, self.cfg["replace"]), self.cfg["style"])
-        t0 = time.time()  # erst einfuegen wenn die Kombi los ist, sonst wird aus Text Strg+Buchstabe
+        t0 = time.time()  # insert only once the keys are released, otherwise text turns into Ctrl+letter
         while any(pressed(k) for k in self.cfg["hotkey"]) and time.time() - t0 < 5:
             time.sleep(0.01)
         if out:
@@ -697,13 +700,13 @@ class Engine(QObject):
 
     def _transcribe_piece(self, audio, context):
         lang, allowed = self.cfg["language"] or None, self.cfg["languages"]
-        if not lang and allowed:  # nur zwischen "meinen Sprachen" waehlen
+        if not lang and allowed:  # only choose between "my languages"
             _, _, probs = self.model.detect_language(audio)
             p = dict(probs)
             lang = max(allowed, key=lambda l: p.get(l, 0.0))
         prompt = context[-300:] if context else STYLE_PROMPT.get(lang)
-        # VAD etwas grosszuegiger (leise/schnelle Woerter bleiben drin); kein Verwerfen von Segmenten als "Stille",
-        # weil die VAD Stille schon entfernt hat
+        # VAD a bit more generous (quiet/fast words stay in); don't drop segments as "silence",
+        # because the VAD already removed silence
         segs, info = self.model.transcribe(audio, language=lang, beam_size=5, vad_filter=True,
                                            vad_parameters=dict(threshold=0.35, speech_pad_ms=500),
                                            no_speech_threshold=None,
@@ -723,7 +726,7 @@ def input_devices():
             and "Microsoft Sound Mapper" not in d["name"]]
 
 
-# ---------------- Grafik ----------------
+# ---------------- Graphics ----------------
 def gradient(x0, y0, x1, y1, stops=None):
     stops = stops or (TH()["a1"], TH()["a2"], TH()["a3"])
     g = QLinearGradient(x0, y0, x1, y1)
@@ -733,7 +736,7 @@ def gradient(x0, y0, x1, y1, stops=None):
 
 
 def app_icon(size=256, th=None):
-    """Logo: Schallwelle links wird zu Textzeilen rechts – Sprache zu Text."""
+    """Logo: a sound wave on the left turns into lines of text on the right – speech to text."""
     th = th or THEMES["aurora"]
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
@@ -749,17 +752,17 @@ def app_icon(size=256, th=None):
     p.setBrush(shine)
     p.drawRoundedRect(QRectF(8 * s, 8 * s, 240 * s, 240 * s), 64 * s, 64 * s)
     p.setBrush(QColor(255, 255, 255))
-    for x, h in [(52, 56), (82, 112), (112, 80)]:  # Welle
+    for x, h in [(52, 56), (82, 112), (112, 80)]:  # wave
         p.drawRoundedRect(QRectF(x * s, (128 - h / 2) * s, 20 * s, h * s), 10 * s, 10 * s)
     p.setBrush(QColor(255, 255, 255, 235))
-    for y, w in [(92, 70), (128, 54), (164, 36)]:  # Textzeilen
+    for y, w in [(92, 70), (128, 54), (164, 36)]:  # text lines
         p.drawRoundedRect(QRectF(146 * s, (y - 10) * s, w * s, 20 * s), 10 * s, 10 * s)
     p.end()
     return pm
 
 
 class PillState:
-    """Zustand und Zeichnung der Pille – gemeinsam fuer das Overlay und die Vorschauen."""
+    """State and drawing of the pill – shared by the overlay and the previews."""
     SIZES = {
         "wave": {"idle": (48, 10), "hover": (96, 26), "loading": (96, 26), "busy": (96, 30), "rec": (150, 40), "error": (96, 26)},
         "line": {"idle": (64, 6), "hover": (110, 20), "loading": (110, 22), "busy": (120, 22), "rec": (190, 34), "error": (110, 22)},
@@ -778,7 +781,7 @@ class PillState:
         self.mode, self.rec_secs = mode, rec_secs
         sizes = self.SIZES.get(style, self.SIZES["wave"])
         tw, th = sizes.get("hover" if mode == "idle" and hover else mode, sizes["idle"])
-        # Feder statt linearem Annaehern: leichtes Ueberschwingen wie bei der Dynamic Island
+        # spring instead of linear easing: slight overshoot like the Dynamic Island
         for _ in range(max(1, int(dt / 0.009 + 0.999))):
             h = dt / max(1, int(dt / 0.009 + 0.999))
             self.vw += ((tw - self.w) * 300 - self.vw * 24) * h
@@ -787,7 +790,7 @@ class PillState:
         self.glow += ((1.0 if mode == "rec" else 0.0) - self.glow) * (1 - math.exp(-dt * 7.5))
         self.t += dt
         self.acc = min(self.acc + dt, 0.1)
-        while self.acc >= 1 / 60:  # Pegelverlauf mit fester Rate, egal wie schnell gezeichnet wird
+        while self.acc >= 1 / 60:  # level history at a fixed rate, no matter how fast we draw
             self.acc -= 1 / 60
             self.levels = self.levels[1:] + [level] if mode == "rec" else [v * 0.85 for v in self.levels]
 
@@ -798,7 +801,7 @@ class PillState:
         a1, a2, a3 = QColor(th["a1"]), QColor(th["a2"]), QColor(th["a3"])
         grad = gradient(r.left(), 0, r.right(), 0, (th["a1"], th["a2"], th["a3"]))
         p.setPen(Qt.NoPen)
-        if self.glow > 0.02 and style != "line":  # weicher Farbschein
+        if self.glow > 0.02 and style != "line":  # soft colour glow
             for i in range(10, 0, -1):
                 g = r.adjusted(-i * 2.2, -i * 2.2, i * 2.2, i * 2.2)
                 col = QColor(a1 if i % 2 else a3)
@@ -874,7 +877,7 @@ class PillState:
                     p.drawRoundedRect(QRectF(x, c.y() - bh / 2, 3, bh), 1.5, 1.5)
                 return
 
-        if mode == "rec" and r.height() > 24:  # wave + neon: Balken
+        if mode == "rec" and r.height() > 24:  # wave + neon: bars
             n = len(self.levels)
             gap = 9.0 if style == "neon" else 6.6
             for i, lv in enumerate(self.levels):
@@ -949,7 +952,7 @@ class Pill(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        # Pille an der Bildschirmkante verankern: unten -> Unterkante fix, oben -> Oberkante fix
+        # anchor the pill to the screen edge: bottom -> bottom edge fixed, top -> top edge fixed
         s = PILL_SCALE.get(self.cfg["pill_size"], 1.0)
         h = self.st.h * s
         p.translate(self.W / 2, 32 + h / 2 if self.cfg["pill_pos"] == "top" else self.H - 32 - h / 2)
@@ -963,7 +966,7 @@ class Pill(QWidget):
         self.hover = False
 
     def body_rect(self):
-        """Wo die Pille gerade auf dem Bildschirm sitzt (globale Koordinaten)."""
+        """Where the pill currently sits on screen (global coordinates)."""
         s = PILL_SCALE.get(self.cfg["pill_size"], 1.0)
         w, h = self.st.w * s, self.st.h * s
         cy = 32 + h / 2 if self.cfg["pill_pos"] == "top" else self.H - 32 - h / 2
@@ -989,13 +992,13 @@ GLOW_COLORS = {"rainbow": ("#ff9f0a", "#ff3b8d", "#b45cff", "#3d7bff", "#2fd3ff"
                "mint": ("#00e676", "#b2ff59", "#1de9b6", "#69f0ae"),
                "red": ("#ff1744", "#ff5252", "#b71c1c", "#ff8a80"),
                "white": ("#ffffff", "#c8d0e0", "#ffffff", "#9aa4b8")}
-GLOW_WIDTH = {"soft": 4.5, "normal": 7.5, "strong": 11.0}  # Breite des Rands in Bildpunkten / GLOW_SCALE
+GLOW_WIDTH = {"soft": 4.5, "normal": 7.5, "strong": 11.0}  # width of the edge in pixels / ScreenGlow.S
 
 
 class ScreenGlow(QWidget):
-    """Leuchtender Bildschirmrand beim Diktieren: Lichtwelle aus der Pille, dann ein weicher Farbrand,
-    der mit der Stimme atmet. In niedriger Aufloesung mit numpy gerechnet und weich hochskaliert."""
-    S = 6  # Rechenaufloesung = Bildschirm / S
+    """Glowing screen edge while dictating: a light wave out of the pill, then a soft colour edge
+    that breathes with your voice. Computed at low resolution with numpy and smoothly upscaled."""
+    S = 6  # render resolution = screen / S
 
     def __init__(self, engine, cfg):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
@@ -1014,7 +1017,7 @@ class ScreenGlow(QWidget):
     def showEvent(self, e):
         hwnd = int(self.winId())
         ex = user32.GetWindowLongPtrW(hwnd, -20)
-        user32.SetWindowLongPtrW(hwnd, -20, ex | 0x08000000 | 0x80 | 0x20)  # kein Fokus, kein Taskleisteneintrag, klick-durch
+        user32.SetWindowLongPtrW(hwnd, -20, ex | 0x08000000 | 0x80 | 0x20)  # no focus, no taskbar entry, click-through
 
     def setup(self):
         geo = QGuiApplication.primaryScreen().geometry()
@@ -1023,12 +1026,12 @@ class ScreenGlow(QWidget):
         w, h = max(8, geo.width() // self.S), max(8, geo.height() // self.S)
         y, x = np.mgrid[0:h, 0:w].astype(np.float32)
         x, y = x + 0.5, y + 0.5
-        k = 5.0  # weiches Minimum der vier Kantenabstaende: runde Ecken statt harter Diagonalen
+        k = 5.0  # soft minimum of the four edge distances: round corners instead of hard diagonals
         self.d = (-k * np.log(np.exp(-x / k) + np.exp(-(w - x) / k) + np.exp(-y / k) + np.exp(-(h - y) / k)) + k * 0.6).astype(np.float32)
         cx, cy = w / 2, h / 2
-        self.ang = (np.arctan2(y - cy, (x - cx) * h / w) / (2 * np.pi) + 0.5).astype(np.float32)  # 0..1 rundherum
+        self.ang = (np.arctan2(y - cy, (x - cx) * h / w) / (2 * np.pi) + 0.5).astype(np.float32)  # 0..1 all the way round
         py = h - 6 if self.cfg["pill_pos"] == "bottom" else 6
-        self.rr = (np.hypot(x - cx, y - py) / np.hypot(w, h)).astype(np.float32)  # Abstand zur Pille
+        self.rr = (np.hypot(x - cx, y - py) / np.hypot(w, h)).astype(np.float32)  # distance to the pill
         self.buf = np.zeros((h, w, 4), np.uint8)
         self.pill_pos = self.cfg["pill_pos"]
 
@@ -1065,7 +1068,7 @@ class ScreenGlow(QWidget):
 
     @staticmethod
     def palette(cols, ph):
-        """Phase 0..1 -> Farbe, ringfoermig zwischen den Palettenfarben interpoliert."""
+        """Phase 0..1 -> colour, interpolated in a ring between the palette colours."""
         n = len(cols)
         f = ph * n
         i0 = f.astype(np.int32) % n
@@ -1075,27 +1078,27 @@ class ScreenGlow(QWidget):
     def render(self, t):
         cols = self.colors()
         width = GLOW_WIDTH.get(self.cfg["glow_strength"], 8.0) * (0.85 + 0.75 * self.lv) * (1 + 0.05 * math.sin(t * 2.1))
-        a = np.minimum(1, np.exp(-self.d / np.float32(width)) * 1.05 + np.exp(-self.d) * 0.3)  # Schein + helle Kante
+        a = np.minimum(1, np.exp(-self.d / np.float32(width)) * 1.05 + np.exp(-self.d) * 0.3)  # glow + bright edge
         ph = (self.ang + np.float32(t * 0.09) + 0.04 * np.sin(np.float32(t * 0.8) + self.ang * np.float32(12.566))) % 1.0
         rgb = self.palette(cols, ph)
-        if self.wave_t is not None:  # Lichtwelle: aus der Pille ueber den Bildschirm, dann zurueck an den Rand
+        if self.wave_t is not None:  # light wave: out of the pill across the screen, then back to the edge
             k = (t - self.wave_t) / 0.75
             if k >= 1:
                 self.wave_t = None
             else:
                 front = 0.15 + 1.25 * (1 - (1 - k) ** 2.2)
                 fade = (1 - k) ** 1.6
-                # warmes Licht flutet den Bildschirm, die helle Front laeuft voraus
+                # warm light floods the screen, the bright front runs ahead
                 wave = (np.clip((front - self.rr) / 0.5, 0, 1) * 0.38 + np.exp(-((self.rr - front) / 0.16) ** 2) * 0.55) * fade
                 edge = a * min(1.0, k * 2.0)
                 a = 1 - (1 - edge) * (1 - wave)
                 mix = wave / np.maximum(a, 1e-3)
                 warm = self.palette(cols, (self.rr * 0.35 + np.float32(t * 0.25)) % 1.0)
-                rgb = rgb + (warm - rgb) * mix[..., None]  # Farben mischen, nicht Phasen: sonst Naht bei 0/1
+                rgb = rgb + (warm - rgb) * mix[..., None]  # mix colours, not phases: otherwise a seam at 0/1
         a = np.clip(a * self.env, 0, 1)
         out = self.buf
         prem = rgb * (a[..., None] * 255)
-        out[..., 0], out[..., 1], out[..., 2] = prem[..., 2], prem[..., 1], prem[..., 0]  # BGRA, vormultipliziert
+        out[..., 0], out[..., 1], out[..., 2] = prem[..., 2], prem[..., 1], prem[..., 0]  # BGRA, premultiplied
         out[..., 3] = (a * 255).astype(np.uint8)
         h, w = out.shape[:2]
         self.img = QImage(out.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied)
@@ -1115,9 +1118,9 @@ def _smooth(x):
 
 
 class Morph(QWidget):
-    """Genie-Effekt: Fenster wird wie durch einen Trichter in die Pille gesaugt (und kommt so wieder heraus).
-    Das Bild wird in duenne waagerechte Streifen geschnitten; jeder Streifen bekommt seine eigene Breite.
-    Eigene Uhr statt Qt-Animation (die laeuft fest mit 60 Bildern/s): gezeichnet wird so oft der Bildschirm kann."""
+    """Genie effect: the window gets sucked into the pill as if through a funnel (and comes back out the same way).
+    The image is cut into thin horizontal strips; each strip gets its own width.
+    Own clock instead of a Qt animation (those run at a fixed 60 fps): we draw as often as the screen can."""
     STRIP, DURATION = 2.0, 520
 
     def __init__(self):
@@ -1135,7 +1138,7 @@ class Morph(QWidget):
         no_activate(self)
 
     def warm_up(self):
-        """Einmal unsichtbar anzeigen: das allererste Anzeigen eines grossen transparenten Fensters stockt sonst."""
+        """Show once invisibly: otherwise the very first show of a big transparent window stutters."""
         self.setGeometry(-6000, -6000, 1400, 1100)
         self.show()
         QTimer.singleShot(80, self.hide)
@@ -1144,14 +1147,14 @@ class Morph(QWidget):
         return self.busy
 
     def run(self, img, small, big, opening, ready, done):
-        """img: Bild des Fensters (echte Pixel, dpr 1); small: Pille; big: sichtbares Fenster (global).
-        ready: laeuft, sobald das Bild deckungsgleich ueber dem Fenster liegt; done: am Ende."""
+        """img: image of the window (real pixels, dpr 1); small: pill; big: visible window (global).
+        ready: runs once the image lies exactly over the window; done: at the end."""
         self.busy = True
         bound = small.united(big).adjusted(-4, -4, 4, 4)
         self.setGeometry(bound)
         o = QPointF(bound.topLeft())
         self.win, self.pill = QRectF(big).translated(-o), QRectF(small).translated(-o)
-        self.flip = self.pill.center().y() < self.win.center().y()  # Pille oben: alles spiegeln
+        self.flip = self.pill.center().y() < self.win.center().y()  # pill at the top: mirror everything
         if self.flip:
             hgt = bound.height()
             mirror = lambda r: QRectF(r.x(), hgt - r.bottom(), r.width(), r.height())
@@ -1162,7 +1165,7 @@ class Morph(QWidget):
         self.show()
         self.repaint()
 
-        def start():  # erst wenn das Bild sicher auf dem Schirm ist: echtes Fenster weg, Uhr los
+        def start():  # only once the image is surely on screen: hide the real window, start the clock
             if ready:
                 ready()
             self.clock.start()
@@ -1178,7 +1181,7 @@ class Morph(QWidget):
         if v >= 1.0:
             self.timer.stop()
             if self.done:
-                self.done()  # echtes Fenster zeigen, solange das Bild noch deckt
+                self.done()  # show the real window while the image still covers it
             QTimer.singleShot(90, self._end)
 
     def _end(self):
@@ -1195,13 +1198,13 @@ class Morph(QWidget):
         if self.flip:
             p.translate(0, self.height())
             p.scale(1, -1)
-        if k <= 0.0005:  # Ruhestellung: Bild exakt wie das Fenster
+        if k <= 0.0005:  # rest position: image exactly like the window
             p.drawPixmap(W, img, QRectF(img.rect()))
             return
-        p.setOpacity(1.0 - _smooth((k - 0.82) / 0.18))  # ganz am Ende in die Pille ausblenden
-        funnel = _smooth(k / 0.45)                       # 1. Trichter bildet sich
-        top = lerp(W.top(), P.top(), _smooth((k - 0.22) / 0.78))     # 2. Oberkante wird hinterhergezogen
-        bot = lerp(W.bottom(), P.bottom(), _smooth((k - 0.05) / 0.6))  # Unterkante taucht zuerst ein
+        p.setOpacity(1.0 - _smooth((k - 0.82) / 0.18))  # fade into the pill at the very end
+        funnel = _smooth(k / 0.45)                       # 1. the funnel forms
+        top = lerp(W.top(), P.top(), _smooth((k - 0.22) / 0.78))     # 2. the top edge is pulled along
+        bot = lerp(W.bottom(), P.bottom(), _smooth((k - 0.05) / 0.6))  # the bottom edge dives in first
         span = max(1.0, P.center().y() - W.top())
         iw, ih = img.width(), img.height()
         y = top
@@ -1214,7 +1217,7 @@ class Morph(QWidget):
             y += h
 
 
-# ---------------- App-Fenster ----------------
+# ---------------- App window ----------------
 def build_qss(t):
     def A(key, alpha):
         c = QColor(t[key])
@@ -1286,7 +1289,7 @@ QMenu::item:selected {{ background: {A('a1', 0x44)}; }}
 
 class Combo(QComboBox):
     def wheelEvent(self, e):
-        e.ignore()  # Mausrad scrollt die Seite, statt still die Auswahl zu wechseln
+        e.ignore()  # mouse wheel scrolls the page instead of silently changing the selection
 
 
 class Switch(QAbstractButton):
@@ -1324,7 +1327,7 @@ class Switch(QAbstractButton):
 
 
 class Stage(QWidget):
-    """Herzstueck der Startseite: Stimm-Welle, die aus der Mitte heraus waechst. Neueste Lautstaerke in der Mitte."""
+    """Heart of the home page: a voice wave growing out from the centre. Newest volume in the middle."""
     HALF = 36
 
     def __init__(self, engine):
@@ -1357,7 +1360,7 @@ class Stage(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         cx, cy = w / 2, h / 2
-        if self.glow > 0.01:  # elliptischer Schein, laeuft zu allen Kanten weich aus
+        if self.glow > 0.01:  # elliptical glow, fading softly to every edge
             col = QColor(th["a1"])
             g = QRadialGradient(0, 0, h / 2)
             col.setAlpha(int((70 if th["dark"] else 40) * self.glow))
@@ -1391,7 +1394,7 @@ class Stage(QWidget):
 
 
 class WeekChart(QWidget):
-    """Woerter pro Tag der letzten 7 Tage; heute in Akzentfarbe."""
+    """Words per day for the last 7 days; today in the accent colour."""
 
     def __init__(self):
         super().__init__()
@@ -1425,12 +1428,12 @@ class WeekChart(QWidget):
 
 
 class HistoryDelegate(QStyledItemDelegate):
-    """Verlaufseintrag: Text gross, Uhrzeit und Sprache gedaempft darunter, Haarlinie als Trenner."""
+    """History entry: text large, time and language muted below, hairline as divider."""
     PAD = 14
 
     def paint(self, p, opt, idx):
         meta = idx.data(Qt.UserRole + 1)
-        if meta is None:  # Tages-Ueberschrift
+        if meta is None:  # day heading
             return super().paint(p, opt, idx)
         th, r = TH(), QRectF(opt.rect).adjusted(6, self.PAD, -6, -self.PAD)
         p.save()
@@ -1460,7 +1463,7 @@ class HistoryDelegate(QStyledItemDelegate):
 
 
 class ThemeCard(QAbstractButton):
-    """Mini-Vorschau eines Farbdesigns."""
+    """Mini preview of a colour theme."""
 
     def __init__(self, key, name):
         super().__init__()
@@ -1513,7 +1516,7 @@ class ThemeCard(QAbstractButton):
 
 
 class AccentDot(QAbstractButton):
-    """Runder Farbtupfer fuer die Akzentfarbe ('' = Farben des Designs)."""
+    """Round colour swatch for the accent colour ('' = theme colours)."""
 
     def __init__(self, key, tip, cols=None):
         super().__init__()
@@ -1531,7 +1534,7 @@ class AccentDot(QAbstractButton):
         p.setPen(Qt.NoPen)
         p.setBrush(gradient(6, 6, 38, 38, cols))
         p.drawEllipse(QRectF(7, 7, 30, 30))
-        if not self.key:  # "A" = automatisch die Farben des Designs
+        if not self.key:  # "A" = automatically the theme colours
             p.setPen(QColor(255, 255, 255, 230))
             p.setFont(QFont("Segoe UI Variable Text", 10, QFont.Bold))
             p.drawText(QRectF(7, 7, 30, 30), Qt.AlignCenter, "A")
@@ -1541,7 +1544,7 @@ class AccentDot(QAbstractButton):
 
 
 class PillCard(QAbstractButton):
-    """Live-Vorschau eines Pillen-Designs mit simulierter Stimme."""
+    """Live preview of a pill style with a simulated voice."""
 
     def __init__(self, style, name):
         super().__init__()
@@ -1559,7 +1562,7 @@ class PillCard(QAbstractButton):
 
     def _tick(self):
         t = self.st.t
-        phase = t % 6  # 4 s sprechen, 1 s schreiben, 1 s ruhig
+        phase = t % 6  # 4 s speaking, 1 s writing, 1 s quiet
         mode = "rec" if phase < 4 else "busy" if phase < 5 else "hover"
         level = abs(math.sin(t * 5.1) * math.sin(t * 1.7)) * 0.9 if mode == "rec" else 0.0
         self.st.step("idle" if mode == "hover" else mode, level, mode == "hover", self.style_, phase)
@@ -1608,9 +1611,9 @@ class Window(QWidget):
         engine.state.connect(self.on_state)
         self.rebuild()
 
-    # ---------- Aufbau ----------
+    # ---------- Building ----------
     def rebuild(self):
-        """Ganze Oberflaeche neu bauen – nach Wechsel von Sprache oder Design."""
+        """Rebuild the whole UI – after changing language or theme."""
         if self.body:
             self.page_idx = self.stack.currentIndex()
             self.body.setParent(None)
@@ -1705,7 +1708,7 @@ class Window(QWidget):
         self._fade.setStartValue(0.0)
         self._fade.setEndValue(1.0)
         self._fade.setEasingCurve(QEasingCurve.OutCubic)
-        self._fade.finished.connect(lambda: page.setGraphicsEffect(None))  # Effekt weg, sonst unscharfer Text
+        self._fade.finished.connect(lambda: page.setGraphicsEffect(None))  # drop the effect, otherwise the text is blurry
         self._fade.start()
 
     def page(self, title_key=None, sub_key=None):
@@ -1765,7 +1768,7 @@ class Window(QWidget):
         for k in sort_keys(keys):
             layout.addWidget(QLabel(key_name(k), objectName=name))
 
-    # ---------- Seiten ----------
+    # ---------- Pages ----------
     def home_page(self):
         w, v = self.page()
         top = QHBoxLayout()
@@ -1842,7 +1845,7 @@ class Window(QWidget):
         self.reveal_step()
 
     def reveal_step(self):
-        """Neuer Text erscheint wie getippt – die eine Bewegung, die zeigt: das hast du gerade gesagt."""
+        """New text appears as if typed – the one motion that says: this is what you just said."""
         self.reveal_n = min(len(self.reveal_text), self.reveal_n + max(1, len(self.reveal_text) // 45))
         self.last_text.setText(self.reveal_text[:self.reveal_n])
         if self.reveal_n < len(self.reveal_text):
@@ -1854,7 +1857,7 @@ class Window(QWidget):
         lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         lst.itemClicked.connect(self.copy_item)
         lst.setItemDelegate(HistoryDelegate(lst))
-        lst.setResizeMode(QListWidget.Adjust)  # Zeilenhoehe bei Fensterbreite neu berechnen
+        lst.setResizeMode(QListWidget.Adjust)  # recompute the row height for the window width
         lst.setMouseTracking(True)
         return lst
 
@@ -2078,7 +2081,7 @@ class Window(QWidget):
         v.addStretch()
         return w
 
-    # ---------- Logik ----------
+    # ---------- Logic ----------
     def set(self, key, value):
         self.cfg[key] = value
         save_json(SETTINGS_FILE, self.cfg)
@@ -2086,7 +2089,7 @@ class Window(QWidget):
     def change_look(self, key, value):
         if self.cfg[key] != value:
             self.set(key, value)
-            QTimer.singleShot(0, self.on_look)  # erst nach dem Klick neu bauen
+            QTimer.singleShot(0, self.on_look)  # rebuild only after the click
 
     def toggle_lang(self, code, on):
         langs = [c for c, _ in LANGUAGES if (c in self.cfg["languages"] and c != code) or (c == code and on)]
@@ -2130,9 +2133,9 @@ class Window(QWidget):
             self.rec_seen = True
             self.rec_keys |= now
             self.keycaps(self.hk_keys, self.rec_keys)
-        elif self.rec_seen:  # alle losgelassen -> fertig
+        elif self.rec_seen:  # all released -> done
             self.rec_timer.stop()
-            self.set("hotkey", sort_keys(self.rec_keys - {0x1B}) or self.cfg["hotkey"])  # nur Esc = abbrechen
+            self.set("hotkey", sort_keys(self.rec_keys - {0x1B}) or self.cfg["hotkey"])  # Esc alone = cancel
             self.refresh_hotkey()
             self.hk_btn.setText(T("change"))
             self.restyle(self.hk_btn, "")
@@ -2186,7 +2189,7 @@ class Window(QWidget):
         for h in reversed(self.history):
             if q not in h["text"].lower():
                 continue
-            if h["time"][:6] != day:  # Ueberschrift je Tag
+            if h["time"][:6] != day:  # heading per day
                 day = h["time"][:6]
                 head = QListWidgetItem(days.get(day, day))
                 head.setFlags(Qt.NoItemFlags)
@@ -2208,7 +2211,7 @@ class Window(QWidget):
         words = sum(len(h["text"].split()) for h in self.history)
         timed = [h for h in self.history if h.get("secs")]
         secs = sum(h["secs"] for h in timed)
-        saved = max(0, words / 40 * 60 - secs)  # Tippen: ~40 Woerter/Minute
+        saved = max(0, words / 40 * 60 - secs)  # typing: ~40 words/minute
         fmt = lambda n: f"{n:,}".replace(",", ".") if CFG["ui_lang"] == "de" else f"{n:,}"
         self.stats["today"].setText(fmt(count(time.strftime("%d.%m."))))
         tw = sum(len(h["text"].split()) for h in timed)
@@ -2253,7 +2256,7 @@ class Window(QWidget):
         self.show_last()
 
     def toggle(self, pill_rect):
-        """Klick auf die Pille: vorne -> schrumpft in die Pille, versteckt -> waechst heraus, verdeckt -> nach vorne."""
+        """Click on the pill: in front -> shrinks into the pill, hidden -> grows out, covered -> to the front."""
         if self.morph.running():
             return
         shown = self.isVisible() and not self.isMinimized()
@@ -2266,7 +2269,7 @@ class Window(QWidget):
             self.last_vis, self.last_bar = vis, img.copy(0, 0, img.width(), self.title_height(vis, img))
 
             def hide_real():
-                no_transitions(self, True)  # Windows-eigene Animation aus, sonst doppelt
+                no_transitions(self, True)  # Windows' own animation off, otherwise it plays twice
                 self.hide()
 
             self.morph.run(img, pill_rect, vis, False, hide_real, lambda: no_transitions(self, False))
@@ -2277,8 +2280,8 @@ class Window(QWidget):
                            lambda: (self.open(), self.repaint(), no_transitions(self, False)))
 
     def visible_rect(self):
-        """Sichtbarer Fensterrahmen ohne die unsichtbaren Ziehraender von Windows 11 (logische Pixel)."""
-        r = wintypes.RECT()  # klappt auch bei verstecktem Fenster
+        """Visible window frame without the invisible resize borders of Windows 11 (logical pixels)."""
+        r = wintypes.RECT()  # works for a hidden window too
         if self.testAttribute(Qt.WA_WState_Created) and not ctypes.windll.dwmapi.DwmGetWindowAttribute(
                 wintypes.HWND(int(self.winId())), 9, ctypes.byref(r), 16):
             d = self.devicePixelRatioF()
@@ -2289,7 +2292,7 @@ class Window(QWidget):
         return max(0, round((self.geometry().top() - vis.top()) * img.height() / max(1, vis.height())))
 
     def rounded(self, src, w, h):
-        """Bild mit runden Fensterecken (wie Windows 11), in echten Pixeln, dpr 1."""
+        """Image with round window corners (like Windows 11), in real pixels, dpr 1."""
         img = QPixmap(w, h)
         img.fill(Qt.transparent)
         p = QPainter(img)
@@ -2303,14 +2306,14 @@ class Window(QWidget):
         return img
 
     def screen_image(self, vis):
-        """Echtes Bildschirmfoto des Fensters samt Windows-Titelleiste: deckt sich pixelgenau."""
+        """Real screenshot of the window including the Windows title bar: matches pixel for pixel."""
         shot = self.screen().grabWindow(0, vis.x() - self.screen().geometry().x(),
                                         vis.y() - self.screen().geometry().y(), vis.width(), vis.height())
         shot.setDevicePixelRatio(1)
         return self.rounded(lambda p: p.drawPixmap(0, 0, shot), shot.width(), shot.height())
 
     def window_image(self, vis):
-        """Zum Oeffnen: frischer Inhalt + Titelleiste vom letzten Schliessen (sonst selbst gemalt)."""
+        """For opening: fresh content + title bar from the last close (otherwise painted ourselves)."""
         d = self.devicePixelRatioF()
         w, h = round(vis.width() * d), round(vis.height() * d)
         g, th = self.geometry(), TH()
@@ -2357,9 +2360,9 @@ assert _ver("v1.10") > _ver("1.9.2") and _ver("v1.2") == _ver("1.2")
 
 
 class Updater(QObject):
-    """Schaut alle paar Stunden auf GitHub nach einem neuen Release. Installer-Version (pythonw + voxa.pyw):
-    neue voxa.pyw laden, pruefen, austauschen; Neustart per Klick. Die selbst gebaute .exe meldet es nur."""
-    found = Signal(str, bool)  # version, schon eingespielt
+    """Checks GitHub for a new release every few hours. Installer version (pythonw + voxa.pyw):
+    download the new voxa.pyw, check it, swap it in; restart with a click. The self-built .exe only reports it."""
+    found = Signal(str, bool)  # version, already applied
 
     def __init__(self, cfg):
         super().__init__()
@@ -2389,7 +2392,7 @@ class Updater(QObject):
             url = next(a["browser_download_url"] for a in rel["assets"] if a["name"] == "voxa.pyw")
             src = self._get(url)
             code = src.decode("utf-8")
-            compile(code, "voxa.pyw", "exec")  # kaputter Download? Dann lieber nichts ersetzen
+            compile(code, "voxa.pyw", "exec")  # broken download? then better replace nothing
             if f'APP_VERSION = "{ver}"' not in code:
                 raise ValueError("Version passt nicht zum Release")
             me = os.path.abspath(__file__)
@@ -2435,10 +2438,10 @@ def dark_titlebar(widget):
     t = TH()
     dwm = ctypes.windll.dwmapi
     hwnd = wintypes.HWND(int(widget.winId()))
-    dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1 if t["dark"] else 0)), 4)  # dunkler Modus
-    dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(ctypes.c_int(colorref(t["side"]))), 4)      # Titelleiste
-    dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_int(colorref(t["border"]))), 4)    # Rahmen
-    dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(ctypes.c_int(colorref(t["text"]))), 4)      # Titeltext
+    dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1 if t["dark"] else 0)), 4)  # dark mode
+    dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(ctypes.c_int(colorref(t["side"]))), 4)      # title bar
+    dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_int(colorref(t["border"]))), 4)    # border
+    dwm.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(ctypes.c_int(colorref(t["text"]))), 4)      # title text
 
 
 def main():
@@ -2446,7 +2449,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Segoe UI Variable Text", 10))
 
-    # nur eine Instanz: zweiter Start oeffnet das Fenster der laufenden
+    # single instance: a second start opens the window of the running one
     sock = QLocalSocket()
     sock.connectToServer("diktat-app")
     if sock.waitForConnected(300):
@@ -2458,14 +2461,14 @@ def main():
     server.listen("diktat-app")
 
     saved = load_json(SETTINGS_FILE, {})
-    if "show" not in saved:  # aeltere Versionen: Leuchten "aus" bzw. Pille ausgeblendet
+    if "show" not in saved:  # older versions: glow "off" or pill hidden
         saved["show"] = "glow" if saved.pop("pill_hide", False) else "pill" if saved.get("glow") == "off" else "both"
     if saved.get("glow") not in GLOW_COLORS and saved.get("glow") != "accent":
         saved["glow"] = "rainbow"
     CFG.update(saved)
     cfg = CFG
     history = load_json(HISTORY_FILE, [])
-    set_autostart(cfg["autostart"])  # Pfad aktuell halten (neuer Name / neuer Ort der .exe)
+    set_autostart(cfg["autostart"])  # keep the path current (new name / new location of the .exe)
     engine = Engine(cfg)
     tray, menu = QSystemTrayIcon(), QMenu()
 
@@ -2481,7 +2484,7 @@ def main():
     win = Window(cfg, engine, history, apply_look)
     engine.result.connect(win.on_result)
     pill = Pill(engine, cfg, win.toggle)
-    glow = ScreenGlow(engine, cfg)  # noqa: F841 – lebt mit der App
+    glow = ScreenGlow(engine, cfg)  # noqa: F841 – lives as long as the app
     server.newConnection.connect(lambda: (server.nextPendingConnection(), win.open()))
 
     tray.setToolTip(APP)
@@ -2510,7 +2513,7 @@ def main():
         win.open()
     engine.run()
     code = app.exec()
-    server.close()  # damit die neue Instanz nicht glaubt, Voxa laeuft noch
+    server.close()  # so the new instance doesn't think Voxa is still running
     if RESTART[0]:
         subprocess.Popen([sys.executable, os.path.abspath(__file__)], creationflags=0x00000008)  # DETACHED_PROCESS
     sys.exit(code)

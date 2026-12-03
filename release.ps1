@@ -1,20 +1,20 @@
-# Neue Voxa-Version veroeffentlichen:
-#   1. APP_VERSION in diktat.py hochzaehlen (z. B. "1.2" -> "1.3")
-#   2. .\release.ps1 "Was neu ist"
-# Baut beide Installer, laedt den Code auf GitHub und erstellt ein Release. Die Voxa deiner Freunde
-# findet es innerhalb von 6 Stunden und spielt es selbst ein (nur die App-Datei, kein Modell).
-# Neue Bibliotheken braucht ein Update? Dann muessen Freunde einmal den neuen Installer starten.
+# Publish a new Voxa version:
+#   1. bump APP_VERSION in diktat.py (e.g. "1.3" -> "1.4")
+#   2. .\release.ps1 "What's new"
+# Builds the installer, pushes the code to GitHub and creates a release. Everyone's Voxa finds it
+# within 6 hours and installs it by itself (only the app file, never the model).
+# If an update needs new libraries, people have to run the new installer once.
 param([string]$Notes = "")
-# Windows PowerShell haelt Hinweise von git/gh auf stderr sonst fuer Fehler: wir pruefen die Rueckgabewerte selbst
+# Windows PowerShell treats git/gh notes on stderr as errors, so we check exit codes ourselves
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $gh = "$env:LOCALAPPDATA\Programs\gh\bin\gh.exe"
-function Test-Ok($what) { if ($LASTEXITCODE -ne 0) { Pop-Location; throw "$what fehlgeschlagen" } }
+function Test-Ok($what) { if ($LASTEXITCODE -ne 0) { Pop-Location; throw "$what failed" } }
 
 Push-Location $root
 $version = (Select-String -Path diktat.py -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
 & $gh release view "v$version" *> $null
-if ($LASTEXITCODE -eq 0) { Pop-Location; throw "v$version gibt es schon - zaehl APP_VERSION in diktat.py hoch." }
+if ($LASTEXITCODE -eq 0) { Pop-Location; throw "v$version already exists - bump APP_VERSION in diktat.py." }
 
 & "$root\installer\build_installer.ps1"
 $tmp = Join-Path $env:TEMP "voxa-release"
@@ -28,7 +28,7 @@ git push -q 2>$null
 Test-Ok "git push"
 
 if (-not $Notes) { $Notes = "Voxa $version" }
-& $gh release create "v$version" VoxaSetup.exe VoxaSetup-Lite.exe "$tmp\voxa.pyw" --title "Voxa $version" --notes $Notes
-Test-Ok "Release erstellen"
+& $gh release create "v$version" VoxaSetup.exe "$tmp\voxa.pyw" --title "Voxa $version" --notes $Notes
+Test-Ok "Creating the release"
 Pop-Location
-Write-Host "Fertig: Voxa $version ist veroeffentlicht."
+Write-Host "Done: Voxa $version is published."
