@@ -381,6 +381,16 @@ class Setup : Form
 
     void InstallModel()
     {
+        // update and the same model picked: keep it untouched. Older installers put other builds into the same folder
+        // (float16 turbo, float16 small), so its files must not be "resumed" as if they were this model.
+        if (update && chosen.Dir == existingModel)
+        {
+            modelFrac = 1;
+            Total(0);
+            ModelLine(L("Sprachmodell bleibt: ", "Speech model kept: ") + chosen.Name + ".");
+            Step(1, 2);
+            return;
+        }
         string modelDir = Path.Combine(dataDir, chosen.Dir);
         ModelFile[] files = chosen.Files;
         Directory.CreateDirectory(modelDir);
@@ -406,6 +416,7 @@ class Setup : Form
     void Download(string url, string path, long size, Action<double> progress, Action<string> line)
     {
         if (size > 0 && File.Exists(path) && new FileInfo(path).Length == size) { progress(1); return; }
+        if (size > 0 && File.Exists(path) && new FileInfo(path).Length > size) File.Delete(path);  // another build's file, not a partial one
         string name = Path.GetFileName(path);
         for (int attempt = 0; ; attempt++)
         {
