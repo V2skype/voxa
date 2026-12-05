@@ -5,7 +5,7 @@ import os, sys, re, gc, json, glob, time, math, types, threading, ctypes, faulth
 from ctypes import wintypes
 
 APP = "Voxa"
-APP_VERSION = "1.4"  # bump on every release (release.ps1 reads it from here)
+APP_VERSION = "1.4.1"  # bump on every release (release.ps1 reads it from here)
 UPDATE_REPO = "V2skype/voxa"  # GitHub repository that hosts the releases
 APPDIR = os.path.join(os.environ["LOCALAPPDATA"], "diktat")  # old folder name kept: the model lives there
 # large-v3 (or large-v3-turbo from the Lite installer) on a GPU; without NVIDIA the smaller, quick "small"
@@ -598,13 +598,20 @@ class Engine(QObject):
         threading.Thread(target=self._main, daemon=True).start()
 
     def _main(self):
-        from faster_whisper import WhisperModel
         self.status.emit("loading")
         if not os.path.exists(os.path.join(MODEL_DIR, "model.bin")):
             # shortcut: no auto-download; the installer puts the model in %LOCALAPPDATA%\diktat
             print("Modell fehlt in", MODEL_DIR)
             self.status.emit("model_missing")
             return self.set_state("error")
+        self._load()
+        self.status.emit("ready")
+        self.set_state("idle")
+        self._poll()
+
+    def _load(self):
+        from faster_whisper import WhisperModel
+        self.model = None
         try:
             self.model = WhisperModel(MODEL_DIR, device="cuda", compute_type="float16")
             self._transcribe(np.zeros(RATE, np.float32), "")  # load CUDA errors and VAD now instead of later
@@ -613,9 +620,6 @@ class Engine(QObject):
             print("GPU nicht nutzbar:", e)
             self.model = WhisperModel(MODEL_DIR, device="cpu", compute_type="int8")
             self.device = "CPU"
-        self.status.emit("ready")
-        self.set_state("idle")
-        self._poll()
 
     def _poll(self):
         was, idle_since, trimmed = False, time.time(), False
@@ -679,7 +683,14 @@ class Engine(QObject):
                 pass
             mode = self.cfg["translate"]
             translate = mode == "always" or (mode == "shift" and self.shift)
-            text, lang = self._transcribe(audio, "" if translate else context, translate)
+            try:
+                text, lang = self._transcribe(audio, "" if translate else context, translate)
+            except RuntimeError as e:  # GPU reset by the driver (e.g. a game crashed it): reload once, retry
+                print("GPU-Fehler, lade neu:", e)
+                self.status.emit("loading")
+                self._load()
+                self.status.emit("ready")
+                text, lang = self._transcribe(audio, "" if translate else context, translate)
             if self.cfg["fillers"]:
                 text = clean_text(text, lang)
             text = fix_start(text, lang, context)
